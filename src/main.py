@@ -79,7 +79,8 @@ def main():
         detector = PredatorDetector(
             model_path=det_config.get('model_path', 'models/detect.tflite'),
             labels_path=det_config.get('labels_path', 'models/labelmap.txt'),
-            confidence_threshold=det_config.get('confidence_threshold', 0.65)
+            confidence_threshold=det_config.get('confidence_threshold', 0.65),
+            num_threads=det_config.get('num_threads')
         )
 
         # RTC
@@ -182,14 +183,21 @@ def main():
     # A real animal shows up again; a one-frame fluke (shadow, leaf, glare) usually doesn't.
     verify_cfg = config.get('detection', {}).get('verify', {})
     verify_enabled = verify_cfg.get('enabled', True)
-    verify_shift = float(verify_cfg.get('shift_degrees', 22))      # ~one tile (66° FOV / 3)
+    verify_shift = float(verify_cfg.get('shift_degrees', 15))      # keeps the animal fully in frame
     verify_floor = float(verify_cfg.get('detect_floor', 0.3))      # read conf this low on rescans
-    verify_settle = float(verify_cfg.get('settle_seconds', 1.5))   # let the turret stop wobbling
+    verify_settle = float(verify_cfg.get('settle_seconds', 0.5))   # small 15° nudge: little wobble
     verify_edge = float(verify_cfg.get('edge_shift_degrees', 5))   # max outward nudge at L2/R2
     # +shift rotates the same way as positive offsets (the "L" positions). If the image's left
     # tile ever turns out to be the scene's right, set invert_direction: true.
     verify_sign = -1 if verify_cfg.get('invert_direction', False) else 1
     alert_threshold = config.get('detector', {}).get('confidence_threshold', 0.65)
+    # Follow-up watch (2026-10-27): a REJECTED detection stays "on watch" for watch_minutes. If a
+    # later sweep sees a predator again — a normal full-confidence first-scan hit, at a DIFFERENT
+    # position/tile — that independent second sighting confirms it and alerts right away. Catches a
+    # fast animal that left before the second look. A fixed object the model keeps misreading is
+    # always in the SAME spot, so it can never confirm itself. 0 = off.
+    watch_seconds = float(verify_cfg.get('watch_minutes', 3)) * 60
+    watch_list = []   # rejected detections: {'t': time, 'cycle': n, 'tag': 'L1L', 'cls': 'coyote', 'when': 'HH:MM:SS'}
 
     def verify_detection(cls, first_conf, tile_idx, tile_tag, ts):
         """Second look at a first-scan detection. Returns (confirmed, avg_conf, best_conf).
@@ -204,45 +212,73 @@ def main():
             shifts = [verify_sign * verify_shift, -verify_sign * verify_shift]  # middle -> both
         best_conf, best_frame, best_tag, captured = 0.0, None, '', False
         best_cls = ''
+        looks = []   # per-look summary, e.g. "+15:none" / "-15:fox 0.718" (middle tile = 2 looks)
         old_thr = detector.confidence_threshold
         try:
+            # PHASE 1 — take every second-look photo FIRST, back to back (2026-10-27). Previously the
+            # model ran on look #1 before look #2 was even taken, so for a middle-tile hit the second
+            # photo came ~9 s late — a running coyote is long gone by then. Photos now, model after.
+            shots = []                                       # (degrees moved, tiles or None)
             for shift in shifts:
                 moved = stepper.nudge(shift, edge_allowance=verify_edge)  # outward at L2/R2: only ~5°
                 try:
-                    time.sleep(verify_settle)
-                    tiles2 = camera.capture_frame()
+                    time.sleep(verify_settle)                # short: a 15° nudge barely wobbles
+                    shots.append((moved, camera.capture_frame()))
                 finally:
                     stepper.unnudge()                        # always go back to the scan position
+            # PHASE 2 — run the model on the photos.
+            for moved, tiles2 in shots:
                 if tiles2 is None:
+                    looks.append(f"{moved:+.0f}:no-image")
                     continue
+                look_best = None
                 captured = True
                 detector.confidence_threshold = verify_floor
                 for i, frame2 in enumerate(tiles2):
-                    for d in detector.detect_predators(frame2, predator_classes=target_classes):
+                    dets2 = detector.detect_predators(frame2, predator_classes=target_classes)
+                    for d in dets2:
+                        if look_best is None or d['confidence'] > look_best[1]:
+                            look_best = (d['class'], d['confidence'], 'LMR'[i])
                         if d['confidence'] > best_conf:      # any predator class counts
                             best_conf, best_frame, best_cls = d['confidence'], frame2, d['class']
                             best_tag = f"{tile_tag}{moved:+.0f}{'LMR'[i]}"
+                    # Save EVERY second-look tile to data/scans/ (like the post-detection scan window),
+                    # including tiles where nothing was found — that's the case worth reviewing
+                    # (turned the wrong way? animal left? real false positive?). 2026-10-14.
+                    try:
+                        top2 = max(dets2, key=lambda d: d['confidence']) if dets2 else None
+                        lbl2 = top2['class'].capitalize() if top2 else 'Background'
+                        conf2 = int(top2['confidence'] * 100) if top2 else 0
+                        PILImage.fromarray(frame2[:, :, ::-1]).save(
+                            str(scan_image_path / f"{ts}_{tile_tag}{moved:+.0f}{'LMR'[i]}_verify_{lbl2}_{conf2}.jpg"),
+                            quality=92)
+                    except Exception as e:  # noqa: BLE001
+                        logger.error(f"Failed to save second-look scan image: {e}")
                 detector.confidence_threshold = old_thr
+                looks.append(f"{moved:+.0f}:" + (f"{look_best[0]} {look_best[1]:.3f} ({look_best[2]})"
+                                                 if look_best else "none"))
         except Exception as e:  # noqa: BLE001
             logger.error(f"Verification failed ({e}) — alerting on the first scan to be safe")
             return True, first_conf, None
         finally:
             detector.confidence_threshold = old_thr
-            time.sleep(verify_settle)                        # settle back before normal scanning
+            # (No settle after returning: the turret's next photo is a full sweep step away, which has
+            #  its own 1.5 s settle in the main loop.)
         if not captured:
             logger.warning("Verification rescan got no image (camera) — alerting on the first scan")
             return True, first_conf, None
         avg = (first_conf + best_conf) / 2
         confirmed = avg >= alert_threshold
         second_as = f" (seen as {best_cls})" if best_cls and best_cls != cls else ""
-        scan_logger.info(f"verify | {cls} first={first_conf:.2f} second={best_conf:.2f}{second_as} "
-                         f"avg={avg:.2f} at={best_tag or tile_tag} -> {'CONFIRMED' if confirmed else 'REJECTED'}")
+        scan_logger.info(f"verify | {cls} first={first_conf:.3f} second={best_conf:.3f}{second_as} "
+                         f"avg={avg:.3f} first_at={tile_tag} second_at={best_tag or 'none'} looks=[{', '.join(looks)}] "
+                         f"-> {'CONFIRMED' if confirmed else 'REJECTED'}")
         logger.info(f"🔍 Verify {cls} [{tile_tag}]: first {first_conf:.2f}, second {best_conf:.2f}{second_as}, "
                     f"avg {avg:.2f} → {'CONFIRMED — alerting' if confirmed else 'rejected as likely false positive'}")
         if best_frame is not None:  # keep the second-look image next to the first-scan image
             try:
                 PILImage.fromarray(best_frame[:, :, ::-1]).save(
-                    str(clean_detection_path / f"{ts}_{best_tag}_{best_cls or cls}_{int(best_conf*100)}%_verify.jpg"),
+                    str(clean_detection_path / f"{ts}_{best_tag}_{best_cls or cls}_{int(best_conf*100)}_verify.jpg"),
                     quality=92)
             except Exception as e:  # noqa: BLE001
                 logger.error(f"Failed to save verification image: {e}")
@@ -416,6 +452,46 @@ def main():
     # Summary heartbeat tracking
     summary_sent_date = None
 
+    def send_verify_summary(today):
+        """Count today's second-look results from scan_confidence.log and send them over LoRa."""
+        import re
+        pat = re.compile(r"^\S+ (\d\d:\d\d):\S* \| verify \| (\w+) first=([\d.]+) second=([\d.]+)"
+                         r"(?: \(seen as (\w+)\))?.*-> (CONFIRMED|REJECTED)")
+        checked = confirmed = watch_alerts = 0
+        rejected = []
+        log_path = "data/logs/scan_confidence.log"
+        if os.path.exists(log_path):
+            with open(log_path, 'r', encoding='utf-8', errors='ignore') as f:
+                for line in f:
+                    if not line.startswith(today):
+                        continue
+                    if '| watch |' in line and '-> ALERT' in line:
+                        watch_alerts += 1        # alerted by the follow-up sighting
+                        continue
+                    m = pat.match(line)
+                    if not m:
+                        continue
+                    checked += 1
+                    hm, cls, first, second, seen_as, result = m.groups()
+                    if result == 'CONFIRMED':
+                        confirmed += 1
+                    else:
+                        entry = f"{hm}/{cls}/{int(float(first)*100)}/{int(float(second)*100)}"
+                        rejected.append(entry + (f"/{seen_as}" if seen_as else ""))
+        lora.send_message(f"SUMMARY4_0,Checked:{checked} Confirmed:{confirmed} Rejected:{len(rejected)} Watch:{watch_alerts}")
+        time.sleep(1)
+        chunk, size, idx = [], 0, 1
+        for e in rejected[-15:]:
+            if size + len(e) + 1 > 200:
+                lora.send_message(f"SUMMARY4_{idx},{' '.join(chunk)}")
+                time.sleep(1)
+                chunk, size, idx = [], 0, idx + 1
+            chunk.append(e)
+            size += len(e) + 1
+        if chunk:
+            lora.send_message(f"SUMMARY4_{idx},{' '.join(chunk)}")
+            time.sleep(1)
+
     def send_summary_heartbeats():
         """Read scan confidence log and send daily summary over LoRa after 9PM"""
         try:
@@ -496,6 +572,15 @@ def main():
             if chunk:
                 lora.send_message(f"SUMMARY3_{msg_index},{' '.join(chunk)}")
                 time.sleep(1)
+
+            # Message 4: second-look check results (2026-10-14). The hourly counts above include
+            # first-scan hits that the second look REJECTED, so the report needs this to tell them
+            # apart. Sent as SUMMARY4_0 = counts, SUMMARY4_1.. = rejected list ("HH:MM/class/first%/
+            # second%[/seen-as]"), newest 15 only to keep LoRa short.
+            try:
+                send_verify_summary(today)
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"Failed to send verification summary: {e}")
 
             # Explicit end-of-summary marker so the STATION knows the full daily summary has arrived
             # and can fire the email report immediately — instead of the station guessing at a fixed
@@ -701,7 +786,7 @@ def main():
                 tile_names = [f'{pos}L', f'{pos}M', f'{pos}R']
                 new_alert = False
                 alerted_this_cycle = set()
-                candidates = {}   # class -> (best first-scan detection, tile_idx, tile_tag, timestamp)
+                handled_this_cycle = set()   # classes already verified/alerted this cycle
                 scan_save_counter += 1
                 scan_cycle_count += 1
                 # Save raw scan images only while inside the post-detection window (see init). The
@@ -713,6 +798,40 @@ def main():
                 for tile_idx, frame in enumerate(tiles):
                     # Run detection on this tile
                     detections = detector.detect_predators(frame, predator_classes=target_classes)
+
+                    # Act on a hit IMMEDIATELY — before checking the other tiles or saving any images
+                    # (2026-10-27). Waiting for the rest of the frame + JPEG saves added ~5-6 s before the
+                    # second look, long enough for a running coyote to leave. One decision per class
+                    # per cycle; classes in alert cooldown are skipped (their alert would be suppressed).
+                    for c in {d['class'] for d in detections}:
+                        if c in handled_this_cycle or alert_handler.in_cooldown(c):
+                            continue
+                        handled_this_cycle.add(c)
+                        hit = max((d for d in detections if d['class'] == c), key=lambda d: d['confidence'])
+                        h_tag = tile_names[tile_idx]
+                        h_ts = now_dt.strftime('%Y-%m-%d_%H-%M-%S')
+                        _now = time.time()
+                        watch_list[:] = [w for w in watch_list if _now - w['t'] <= watch_seconds]
+                        # Follow-up watch: an earlier rejection (from an EARLIER sweep) + this new strong
+                        # hit at a DIFFERENT spot = two independent sightings -> alert now, no rescan.
+                        prior = next((w for w in watch_list
+                                      if w['cycle'] < scan_cycle_count and w['tag'] != h_tag), None)
+                        if prior:
+                            watch_list.clear()
+                            scan_logger.info(f"watch | {c} conf={hit['confidence']:.3f} at={h_tag} after rejected "
+                                             f"{prior['cls']} at={prior['tag']} {prior['when']} -> ALERT")
+                            logger.info(f"👀 Follow-up sighting: {c} at {h_tag} after a rejected {prior['cls']} at "
+                                        f"{prior['tag']} ({prior['when']}) — alerting")
+                            confirmed, send_conf = True, hit['confidence']
+                        else:
+                            confirmed, send_conf, _ = verify_detection(c, hit['confidence'], tile_idx, h_tag, h_ts)
+                            if not confirmed and watch_seconds > 0:
+                                watch_list.append({'t': _now, 'cycle': scan_cycle_count, 'tag': h_tag,
+                                                   'cls': c, 'when': now_dt.strftime('%H:%M:%S')})
+                        if confirmed:
+                            if alert_handler.send_alert(dict(hit, confidence=send_conf), image=None, position=h_tag):
+                                new_alert = True
+                                alerted_this_cycle.add(c)
 
                     # Log detections and save scanned image
                     try:
@@ -739,7 +858,7 @@ def main():
                         timestamp_str = now_dt.strftime('%Y-%m-%d_%H-%M-%S')
                         tile_tag = tile_names[tile_idx]
                         top = detections[0]
-                        img_base = f"{timestamp_str}_{tile_tag}_{top['class']}_{int(top['confidence']*100)}%"
+                        img_base = f"{timestamp_str}_{tile_tag}_{top['class']}_{int(top['confidence']*100)}"
 
                         # Save clean image — all detections, no annotation
                         try:
@@ -766,25 +885,6 @@ def main():
                         for detection in detections:
                             logger.info(f"🎯 [{tile_tag}] Detected: {detection['class']} "
                                         f"(confidence: {detection['confidence']:.2f})")
-
-                            # Don't alert yet — remember the best first-scan hit per class; it is
-                            # verified with a second look after all 3 tiles are checked (below).
-                            c = detection['class']
-                            if c not in candidates or detection['confidence'] > candidates[c][0]['confidence']:
-                                candidates[c] = (detection, tile_idx, tile_tag, timestamp_str)
-
-                # Verify each candidate (rotate toward it, rescan, return), then alert only if the
-                # average of the two scans clears the threshold. Classes still in alert cooldown are
-                # skipped — the alert would be suppressed anyway, so no point moving the turret.
-                for c, (detection, t_idx, t_tag, ts) in candidates.items():
-                    if alert_handler.in_cooldown(c):
-                        continue
-                    confirmed, avg_conf, _ = verify_detection(c, detection['confidence'], t_idx, t_tag, ts)
-                    if confirmed:
-                        alert = dict(detection, confidence=avg_conf)  # alert carries the 2-scan average
-                        if alert_handler.send_alert(alert, image=None, position=t_tag):
-                            new_alert = True
-                            alerted_this_cycle.add(c)
 
                 # NOTE: no immediate heartbeat on new detection anymore. The PREDATOR alert
                 # (sent via alert_handler.send_alert above) is what notifies + updates the

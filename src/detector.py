@@ -18,7 +18,7 @@ _IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 class PredatorDetector:
     """TFLite detector supporting classification, YOLO11 and PicoDet model formats"""
 
-    def __init__(self, model_path, labels_path, confidence_threshold=0.65):
+    def __init__(self, model_path, labels_path, confidence_threshold=0.65, num_threads=None):
         self.model_path = model_path
         self.confidence_threshold = confidence_threshold
 
@@ -26,7 +26,11 @@ class PredatorDetector:
         self.labels = self._load_labels(labels_path)
 
         # Initialize TFLite interpreter
-        self.interpreter = Interpreter(model_path=model_path)
+        # num_threads: CPU cores the model may use. None = runtime default. The Pi Zero 2 W has 4
+        # cores; 4 threads is usually ~2-3x faster per tile, but runs the Pi hotter (2026-10-27).
+        self.num_threads = num_threads
+        self.interpreter = (Interpreter(model_path=model_path, num_threads=int(num_threads))
+                            if num_threads else Interpreter(model_path=model_path))
         self.interpreter.allocate_tensors()
 
         # Get input and output details
@@ -78,7 +82,8 @@ class PredatorDetector:
         self._time_max_ms = 0.0
         self._log_every = 100   # log a rolling summary every N detect() calls (0 = never)
 
-        logger.info(f"Detector initialized: {self.input_width}x{self.input_height} ({self.model_type})")
+        logger.info(f"Detector initialized: {self.input_width}x{self.input_height} ({self.model_type}), "
+                    f"threads={self.num_threads or 'default'}")
         logger.info(f"Loaded {len(self.labels)} labels")
 
     def get_speed_stats(self, reset=False):

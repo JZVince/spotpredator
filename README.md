@@ -164,14 +164,22 @@ flowchart TD
 ```
 
 **Second-look check:** a first-scan detection is not alerted right away. The turret turns about
-22° toward where the box was (left tile → left, right tile → right, middle → one look each way),
+15° toward where the box was (left tile → left, right tile → right, middle → one look each way),
 scans again, and turns back. The alert is sent only if
 
 ```
 (first-scan confidence + best second-scan confidence for the same animal) / 2  ≥  threshold
 ```
 
-A real animal shows up again; a one-frame fluke (shadow, glare, a leaf) usually doesn't. At the
+The second look counts any predator (a coyote is sometimes read as a fox from a different angle),
+and it happens as soon as the hit is found — before the rest of the frame is checked — so a
+moving animal has as little time as possible to leave. A real animal shows up again; a one-frame
+fluke (shadow, glare, a leaf) usually doesn't.
+
+**Follow-up sighting:** a fast animal can still leave before the second look. So a rejected
+detection stays on watch for 3 minutes: if a later sweep sees a predator again **at full
+confidence and in a different spot**, that second, independent sighting alerts right away. A
+fixed object the model keeps misreading is always in the same spot, so it can't confirm itself. At the
 edge positions (L2/R2) the outward turn is limited to 5° to protect the camera cable. If the
 camera fails during the second look, the alert is sent anyway. Rejected detections still count
 in the daily summary's "detections by hour", and their second-look image is saved with a
@@ -242,6 +250,7 @@ Edit `config.yaml` to match your setup:
 ```yaml
 detector:
   confidence_threshold: 0.8     # Raise to reduce false positives
+  num_threads: 4                # CPU cores for the model — faster, but the Pi runs hotter
 
 hardware:
   lora:
@@ -253,7 +262,8 @@ detection:
   cooldown_period: 180          # Seconds before re-alerting same predator
   verify:
     enabled: true               # Second-look check before alerting
-    shift_degrees: 22           # How far to turn toward the detection (~one tile)
+    watch_minutes: 3            # Rejected hits stay on watch; a strong repeat elsewhere alerts (0 = off)
+    shift_degrees: 15           # How far to turn toward the detection
     edge_shift_degrees: 5       # Max outward turn at L2/R2 (camera cable limit)
     invert_direction: false     # Set true if the second look turns AWAY from the animal
   schedule_enabled: true

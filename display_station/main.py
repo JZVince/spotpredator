@@ -373,6 +373,8 @@ class DisplayStation:
                     # Normalize SUMMARY3_N chunks into SUMMARY3
                     if msg_type.startswith("SUMMARY3_"):
                         msg_type = "SUMMARY3"
+                    elif msg_type.startswith("SUMMARY4_"):   # second-look check results (chunked)
+                        msg_type = "SUMMARY4"
                     return {
                         'type': msg_type,
                         'data': parts[1]
@@ -442,10 +444,10 @@ class DisplayStation:
                             logger.info(f"💓 Heartbeat: {alert['status']} at {alert['time']}")
                             detection_logger.info(f"HEARTBEAT | {alert['status']} | {alert['time']}")
                             field_logger.info(f"HEARTBEAT | {alert['status']} | {alert['time']}")
-                        elif alert['type'] in ('SUMMARY1', 'SUMMARY2', 'SUMMARY3'):
-                            if alert['type'] == 'SUMMARY3' and alert['type'] in self.summary_stats:
-                                # Append chunks for SUMMARY3
-                                self.summary_stats['SUMMARY3'] += ' ' + alert['data']
+                        elif alert['type'] in ('SUMMARY1', 'SUMMARY2', 'SUMMARY3', 'SUMMARY4'):
+                            if alert['type'] in ('SUMMARY3', 'SUMMARY4') and alert['type'] in self.summary_stats:
+                                # Append chunks for SUMMARY3 / SUMMARY4
+                                self.summary_stats[alert['type']] += ' ' + alert['data']
                             else:
                                 self.summary_stats[alert['type']] = alert['data']
                             logger.info(f"📊 {alert['type']} received: {alert['data']}")

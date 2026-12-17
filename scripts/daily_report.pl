@@ -59,10 +59,10 @@ while (my $line = <$fh>) {
     elsif ($line =~ /PREDATOR \| (\w+) \| (?:pos=(\S+) \| )?confidence=([\d.]+) \| (\S+)/) {
         push @predator_alerts, { type => $1, position => ($2 // ''), confidence => $3, time => $4 };
     }
-    elsif ($line =~ /(SUMMARY[123]) \| (.+)/) {
-        # Append SUMMARY3 chunks, overwrite SUMMARY1/2
-        if ($1 eq 'SUMMARY3' && exists $summary{SUMMARY3}) {
-            $summary{SUMMARY3} .= ' ' . $2;
+    elsif ($line =~ /(SUMMARY[1234]) \| (.+)/) {
+        # Append SUMMARY3/4 chunks, overwrite SUMMARY1/2
+        if (($1 eq 'SUMMARY3' || $1 eq 'SUMMARY4') && exists $summary{$1}) {
+            $summary{$1} .= ' ' . $2;
         } else {
             $summary{$1} = $2;
         }
@@ -74,6 +74,16 @@ close($fh);
 if (exists $summary{SUMMARY3}) {
     while ($summary{SUMMARY3} =~ /(\d+)h:(\d+)/g) {
         $hourly_predator{$1} = $2;
+    }
+}
+
+# Second-look check results (SUMMARY4): "Checked:5 Confirmed:1 Rejected:4 08:24/raptor/96/0 18:15/fox/88/72/raptor ..."
+my %verify;           # checked / confirmed / rejected counts
+my @verify_rejected;  # { time, type, first, second, seen_as }
+if (exists $summary{SUMMARY4}) {
+    $verify{$1} = $2 while $summary{SUMMARY4} =~ /(Checked|Confirmed|Rejected|Watch):(\d+)/g;
+    while ($summary{SUMMARY4} =~ m{(\d\d:\d\d)/(\w+)/(\d+)/(\d+)(?:/(\w+))?}g) {
+        push @verify_rejected, { time => $1, type => $2, first => $3, second => $4, seen_as => ($5 // '') };
     }
 }
 
@@ -123,6 +133,23 @@ if (%summary) {
     $report .= "$summary{SUMMARY2}\n" if exists $summary{SUMMARY2};
 } else {
     $report .= "No scan summary received today.\n";
+}
+$report .= "\n";
+
+# Second-look check
+$report .= "SECOND-LOOK CHECK\n";
+$report .= "-" x 40 . "\n";
+if (%verify) {
+    $report .= "Checked: $verify{Checked}   Confirmed (alerted): $verify{Confirmed}   Rejected: $verify{Rejected}\n";
+    $report .= "Alerted by follow-up sighting (rejected, then seen again elsewhere): $verify{Watch}\n" if $verify{Watch};
+    for my $v (@verify_rejected) {
+        my $seen = $v->{seen_as} ? " (seen as $v->{seen_as})" : "";
+        my $second = $v->{second} > 0 ? "$v->{second}%$seen" : "nothing found";
+        $report .= "  REJECTED $v->{time} - $v->{type} first $v->{first}%, second look $second\n";
+    }
+    $report .= "  Note: rejected first-scan hits are still counted in Detections by Hour.\n" if $verify{Rejected};
+} else {
+    $report .= "No second-look data received today.\n";
 }
 $report .= "\n" . "=" x 60 . "\n";
 
@@ -191,10 +218,11 @@ sub build_html {
     if (@predator_alerts) {
         for my $a (@predator_alerts) {
             my $conf_pct = int($a->{confidence} * 100);
-            $alert_rows .= "<tr><td>$a->{time}</td><td>$a->{type}</td><td>${conf_pct}%</td></tr>\n";
+            my $loc = $a->{position} // '';
+            $alert_rows .= "<tr><td>$a->{time}</td><td>$a->{type}</td><td>${conf_pct}%</td><td>$loc</td></tr>\n";
         }
     } else {
-        $alert_rows = '<tr><td colspan="3" style="color:#666;">No predator alerts today.</td></tr>';
+        $alert_rows = '<tr><td colspan="4" style="color:#666;">No predator alerts today.</td></tr>';
     }
 
     # Heartbeat section
@@ -214,6 +242,26 @@ sub build_html {
         $summary_html .= "<p>$summary{SUMMARY2}</p>" if exists $summary{SUMMARY2};
     } else {
         $summary_html = '<p style="color:#666;">No scan summary received today.</p>';
+    }
+
+    # Second-look check section
+    my $verify_html = '';
+    if (%verify) {
+        $verify_html = "<p><strong>Checked:</strong> $verify{Checked} &nbsp; <strong>Confirmed (alerted):</strong> $verify{Confirmed} &nbsp; <strong>Rejected:</strong> $verify{Rejected}</p>";
+        $verify_html .= "<p><strong>Alerted by follow-up sighting:</strong> $verify{Watch} <span style='color:#666;'>(rejected, then seen again elsewhere within 3 min)</span></p>" if $verify{Watch};
+        if (@verify_rejected) {
+            $verify_html .= '<table style="width:100%;border-collapse:collapse;"><tr style="background:#f5f5f5;">'
+                . '<th style="text-align:left;padding:6px;">Time</th><th style="text-align:left;padding:6px;">First scan</th>'
+                . '<th style="text-align:left;padding:6px;">Second look</th></tr>';
+            for my $v (@verify_rejected) {
+                my $seen = $v->{seen_as} ? " (as $v->{seen_as})" : "";
+                my $second = $v->{second} > 0 ? "$v->{second}%$seen" : "nothing found";
+                $verify_html .= "<tr><td style='padding:6px;'>$v->{time}</td><td style='padding:6px;'>$v->{type} $v->{first}%</td><td style='padding:6px;'>$second</td></tr>";
+            }
+            $verify_html .= '</table><p style="color:#666;font-size:13px;">Rejected first-scan hits are still counted in Detections by Hour below.</p>';
+        }
+    } else {
+        $verify_html = '<p style="color:#666;">No second-look data received today.</p>';
     }
 
     # HTML bar chart
@@ -260,6 +308,7 @@ sub build_html {
       <th style="text-align:left;padding:8px;">Time</th>
       <th style="text-align:left;padding:8px;">Type</th>
       <th style="text-align:left;padding:8px;">Confidence</th>
+      <th style="text-align:left;padding:8px;">Location</th>
     </tr>
     $alert_rows
   </table>
@@ -269,6 +318,9 @@ sub build_html {
 
   <h3 style="border-bottom:2px solid #ddd;padding-bottom:6px;margin-top:24px;">Field Scan Summary</h3>
   $summary_html
+
+  <h3 style="border-bottom:2px solid #ddd;padding-bottom:6px;margin-top:24px;">Second-Look Check</h3>
+  $verify_html
 
   <h3 style="border-bottom:2px solid #ddd;padding-bottom:6px;margin-top:24px;">Detections by Hour</h3>
   $chart_html
